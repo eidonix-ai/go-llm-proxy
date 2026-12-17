@@ -53,7 +53,7 @@ func (p *Pipeline) BodyNeedsProcessing(body []byte) bool {
 // model — a fast pre-check so handlers can skip the pipeline entirely when
 // no interception stage is enabled.
 func (p *Pipeline) ShouldProcess(model *config.ModelConfig) bool {
-	return p.shouldRewriteVision(model) || p.shouldRewriteDocuments(model) || p.shouldRewriteSearch(model)
+	return p.shouldRewriteVision(model) || p.shouldRewriteDocuments(model) || p.ShouldRewriteSearch(model)
 }
 
 // shouldRewriteVision reports whether the proxy should intercept image_url
@@ -88,22 +88,18 @@ func (p *Pipeline) shouldRewriteDocuments(model *config.ModelConfig) bool {
 	return model.RewriteDocuments != "off"
 }
 
-// shouldRewriteSearch reports whether the proxy should inject/convert the
-// web_search tool for this model. Auto activates only when a search key
-// actually resolves for this model — protocol plays no part, since a
+// ShouldRewriteSearch reports whether the proxy should inject/convert and
+// execute the server-side web_search tool for this model. Auto activates only
+// when a search key resolves for this model — protocol plays no part, since a
 // third-party Anthropic-shaped backend has no native search tool of its own
 // any more than an OpenAI-shaped one does. Force off opts a specific model
 // out even when a search key is configured; force on has no separate effect
 // beyond auto today, since there is nothing to force without a key.
-func (p *Pipeline) shouldRewriteSearch(model *config.ModelConfig) bool {
-	switch model.RewriteWebSearch {
-	case "on":
-		return true
-	case "off":
+func (p *Pipeline) ShouldRewriteSearch(model *config.ModelConfig) bool {
+	if model.RewriteWebSearch == "off" {
 		return false
-	default:
-		return len(p.ResolveSearchEntries(model)) > 0
 	}
+	return len(p.ResolveSearchEntries(model)) > 0
 }
 
 // resolveVisionProcessors returns the priority-ordered vision cascade for the
@@ -182,7 +178,7 @@ func (p *Pipeline) ProcessRequest(ctx context.Context, chatReq map[string]any,
 
 	rewriteVisionEnabled := p.shouldRewriteVision(targetModel)
 	rewriteDocumentsEnabled := p.shouldRewriteDocuments(targetModel)
-	rewriteSearchEnabled := p.shouldRewriteSearch(targetModel)
+	rewriteSearchEnabled := p.ShouldRewriteSearch(targetModel)
 	if !rewriteVisionEnabled && !rewriteDocumentsEnabled && !rewriteSearchEnabled {
 		return chatReq, nil
 	}

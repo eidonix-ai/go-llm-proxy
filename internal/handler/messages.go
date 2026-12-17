@@ -192,6 +192,12 @@ func (h *MessagesHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	applyModelOptions(chatReq, req, model)
 
+	// Capture whether the proxy owns server-side web_search for this request
+	// before ProcessRequest strips InternalKeyStrippedTools. Client-defined
+	// custom tools named "web_search" (without a web_search_* server tool) pass
+	// through untouched, and models with rewrite_web_search: "off" never intercept.
+	searchEnabled := h.pipeline != nil && h.pipeline.ShouldRewriteSearch(model) && pipeline.HasProxyServerSearch(chatReq)
+
 	// Run pipeline pre-send processors (vision, PDF, etc.).
 	// For streaming requests, send SSE keepalives during processing to prevent
 	// the client from timing out while the vision model describes images or a
@@ -302,9 +308,9 @@ func (h *MessagesHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	reqBytes := int64(len(chatBody))
 	if req.Stream {
 		disarmIfStream(resp, disarmTimeout) // a live stream may run as long as it needs
-		h.handleStreaming(w, resp, req, model, chatReq, reqBytes, keyName, keyHash, startTime, headersAlreadySent)
+		h.handleStreaming(w, resp, req, model, chatReq, reqBytes, keyName, keyHash, startTime, headersAlreadySent, searchEnabled)
 	} else {
-		h.handleNonStreaming(w, resp, req, model, chatReq, reqBytes, keyName, keyHash, startTime)
+		h.handleNonStreaming(w, resp, req, model, chatReq, reqBytes, keyName, keyHash, startTime, searchEnabled)
 	}
 }
 
@@ -483,7 +489,7 @@ func (h *MessagesHandler) handleNativePassthrough(ctx context.Context, disarmTim
 
 // --- Non-streaming handler ---
 
-func (h *MessagesHandler) handleNonStreaming(w http.ResponseWriter, resp *http.Response, req messagesRequest, model *config.ModelConfig, chatReq map[string]any, requestBytes int64, keyName, keyHash string, startTime time.Time) {
+func (h *MessagesHandler) handleNonStreaming(w http.ResponseWriter, resp *http.Response, req messagesRequest, model *config.ModelConfig, chatReq map[string]any, requestBytes int64, keyName, keyHash string, startTime time.Time, searchEnabled bool) {
 	body, err := io.ReadAll(io.LimitReader(resp.Body, api.MaxResponseBodySize))
 	if err != nil {
 		httputil.WriteAnthropicError(w, http.StatusBadGateway, "api_error", "failed to read upstream response")
@@ -497,7 +503,7 @@ func (h *MessagesHandler) handleNonStreaming(w http.ResponseWriter, resp *http.R
 	}
 
 	// Search tool loop: if the response calls web_search, execute and re-send.
-	if h.pipeline != nil && len(chatResp.Choices) > 0 && pipeline.HasSearchToolCall(chatResp.Choices[0].Message.ToolCalls) {
+	if searchEnabled && h.pipeline != nil && len(chatResp.Choices) > 0 && pipeline.HasSearchToolCall(chatResp.Choices[0].Message.ToolCalls) {
 		ctx := resp.Request.Context()
 		finalResp, err := h.pipeline.HandleNonStreamingSearchLoop(ctx, chatReq, model, &chatResp,
 			func(req map[string]any) (*api.ChatResponse, error) {

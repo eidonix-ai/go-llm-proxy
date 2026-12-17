@@ -172,35 +172,39 @@ func (p *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Pipeline + search: parse body once for both if needed.
+	// Pipeline + server-side search: parse body once for both if needed.
+	// Only intercept web_search on /v1/chat/completions when the client explicitly
+	// asked for a server-side search feature (web_search_options or a non-function
+	// server tool like web_search_preview). Client-owned function tools
+	// ({"type":"function","function":{"name":"web_search",...}} — e.g. Cletus,
+	// MCP clients) must pass straight through to the client untouched.
 	isChatCompletions := cleanPath == "/v1/chat/completions" && !isMultipart
 	var parsedChatReq map[string]any
+	searchEnabled := false
 
-	if p.pipeline != nil && isChatCompletions && p.pipeline.BodyNeedsProcessing(body) {
+	needsContentProcessing := p.pipeline != nil && isChatCompletions && p.pipeline.BodyNeedsProcessing(body)
+	needsServerSearch := p.pipeline != nil && isChatCompletions && p.pipeline.ShouldRewriteSearch(model) && pipeline.BodyHasServerSearch(body)
+
+	if needsContentProcessing || needsServerSearch {
 		if err := json.Unmarshal(body, &parsedChatReq); err != nil {
 			slog.Warn("pipeline: failed to parse request body for processing", "error", err)
 		} else {
+			if needsServerSearch {
+				searchEnabled = pipeline.ExtractChatServerSearchTools(parsedChatReq)
+			}
 			processed, pErr := p.pipeline.ProcessRequest(r.Context(), parsedChatReq, model)
 			if pErr != nil {
 				slog.Warn("pipeline: processing failed, sending original request", "error", pErr)
+				searchEnabled = false
 			} else {
 				parsedChatReq = processed
 				if newBody, mErr := json.Marshal(processed); mErr != nil {
 					slog.Error("pipeline: failed to re-marshal processed request", "error", mErr)
+					searchEnabled = false
 				} else {
 					body = newBody
 				}
 			}
-		}
-	}
-
-	// Check if post-response search is possible. Reuse already-parsed body if available.
-	searchEnabled := false
-	if p.pipeline != nil && isChatCompletions && p.pipeline.ResolveWebSearchKey(model) != "" {
-		if parsedChatReq != nil {
-			searchEnabled = true
-		} else if err := json.Unmarshal(body, &parsedChatReq); err == nil {
-			searchEnabled = true
 		}
 	}
 

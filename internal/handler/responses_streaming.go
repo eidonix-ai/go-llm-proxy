@@ -73,7 +73,7 @@ func (t *toolCallTracker) add(index int, tcs *toolCallState) {
 
 func (t *toolCallTracker) reset() { *t = toolCallTracker{} }
 
-func (h *ResponsesHandler) handleStreaming(w http.ResponseWriter, resp *http.Response, req responsesRequest, model *config.ModelConfig, chatReq map[string]any, requestBytes int64, keyName, keyHash string, startTime time.Time, headersAlreadySent bool) {
+func (h *ResponsesHandler) handleStreaming(w http.ResponseWriter, resp *http.Response, req responsesRequest, model *config.ModelConfig, chatReq map[string]any, requestBytes int64, keyName, keyHash string, startTime time.Time, headersAlreadySent bool, searchEnabled bool) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		httputil.WriteError(w, http.StatusInternalServerError, "streaming not supported")
@@ -121,10 +121,10 @@ func (h *ResponsesHandler) handleStreaming(w http.ResponseWriter, resp *http.Res
 	var usageData *api.ChunkUsage
 	createdEmitted := false
 
-	// Search buffering: when pipeline search is enabled, buffer tool call events
-	// AND content that appears before tool calls. This prevents "transition text"
-	// like "Good data. Let me search..." from being shown before a search.
-	searchEnabled := h.pipeline != nil && h.pipeline.ResolveWebSearchKey(model) != ""
+	// Search buffering: when proxy-owned server search is enabled for this
+	// request, buffer tool call events AND content that appears before tool
+	// calls. This prevents "transition text" like "Good data. Let me search..."
+	// from being shown before a search.
 	type bufferedEvent struct {
 		eventType string
 		data      map[string]any
@@ -972,7 +972,7 @@ func (h *ResponsesHandler) streamResponsesFromBackend(
 
 	// Content buffering: buffer content until we know if it's followed by search tool calls.
 	// This prevents "transition text" like "Good data. Let me search..." from being emitted.
-	searchEnabled := h.pipeline != nil && h.pipeline.ResolveWebSearchKey(model) != ""
+	searchEnabled := h.pipeline != nil && h.pipeline.ShouldRewriteSearch(model)
 	var contentBuffer strings.Builder
 	type bufferedEvent struct {
 		eventType string

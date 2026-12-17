@@ -35,7 +35,7 @@ var messagesPingInterval = 15 * time.Second
 // reasoning deltas can be large; 16 MiB is far above anything legitimate.
 const maxSSELineSize = 16 * 1024 * 1024
 
-func (h *MessagesHandler) handleStreaming(w http.ResponseWriter, resp *http.Response, req messagesRequest, model *config.ModelConfig, chatReq map[string]any, requestBytes int64, keyName, keyHash string, startTime time.Time, headersAlreadySent bool) {
+func (h *MessagesHandler) handleStreaming(w http.ResponseWriter, resp *http.Response, req messagesRequest, model *config.ModelConfig, chatReq map[string]any, requestBytes int64, keyName, keyHash string, startTime time.Time, headersAlreadySent bool, searchEnabled bool) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		httputil.WriteAnthropicError(w, http.StatusInternalServerError, "api_error", "streaming not supported")
@@ -177,8 +177,9 @@ func (h *MessagesHandler) handleStreaming(w http.ResponseWriter, resp *http.Resp
 		reasoningBlockOpen = false
 	}
 
-	// Determine if search buffering is needed.
-	searchEnabled := h.pipeline != nil && h.pipeline.ResolveWebSearchKey(model) != ""
+	// searchEnabled is computed by the caller before ProcessRequest strips
+	// InternalKeyStrippedTools: true only when the client requested a server
+	// web_search_* tool and proxy-side search rewriting is active for model.
 
 	// bufferedEvent stores tool call events that may need to be replayed or discarded.
 	type bufferedEvent struct {

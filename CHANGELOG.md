@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## v0.8.4 — 2026-12-17
+
+### Fixed
+- Scoped proxy-side `web_search` interception strictly to requests that declare a server-side search tool (`web_search_20250305`, `web_search_preview`, `web_search_preview_2025_03_11`, non-function `type: "web_search"`, or Chat Completions `web_search_options`). Client-defined function tools named `web_search` (such as Cletus or MCP clients) now pass straight through without being hijacked or buffered, while Claude Code CLI and Codex CLI keep full proxy web search.
+- Honored per-model `rewrite_web_search: "off"` on post-response search interception across `/v1/chat/completions`, `/v1/messages`, and `/v1/responses` (not just pre-request tool injection).
+
 ## v0.8.3 — 2026-12-02
 
 ### Added

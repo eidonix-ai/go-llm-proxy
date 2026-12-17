@@ -512,3 +512,101 @@ func TestProxyExtraBodyDefaults(t *testing.T) {
 		t.Fatalf("expected chat_template_kwargs.enable_thinking=true, got %#v", captured["chat_template_kwargs"])
 	}
 }
+
+func TestProxyHandler_ClientFunctionWebSearch_PassesThroughWithoutInterception(t *testing.T) {
+	// Cletus and MCP clients send their own client-side function tool named
+	// "web_search" on /v1/chat/completions. Even when the proxy has a global
+	// Tavily key configured, it must NOT hijack client-defined web_search calls.
+	for _, streaming := range []bool{true, false} {
+		name := "non-streaming"
+		if streaming {
+			name = "streaming"
+		}
+		t.Run(name, func(t *testing.T) {
+			calls := 0
+			proxy, ts := newTestProxyHandlerWithSearch(t, func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				if streaming {
+					w.Header().Set("Content-Type", "text/event-stream")
+					w.WriteHeader(http.StatusOK)
+					flusher := w.(http.Flusher)
+					chunks := []string{
+						`{"id":"c1","model":"test-model","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"Let me search."},"finish_reason":null}]}`,
+						`{"id":"c1","model":"test-model","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_ws1","type":"function","function":{"name":"web_search","arguments":""}}]},"finish_reason":null}]}`,
+						`{"id":"c1","model":"test-model","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"query\":\"qwen4-flash\"}"}}]},"finish_reason":null}]}`,
+						`{"id":"c1","model":"test-model","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`,
+					}
+					for _, c := range chunks {
+						fmt.Fprintf(w, "data: %s\n\n", c)
+						flusher.Flush()
+					}
+					fmt.Fprintf(w, "data: [DONE]\n\n")
+					flusher.Flush()
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				json.NewEncoder(w).Encode(map[string]any{
+					"id": "c1", "model": "test-model",
+					"choices": []map[string]any{{
+						"index": 0, "finish_reason": "tool_calls",
+						"message": map[string]any{
+							"role": "assistant",
+							"tool_calls": []map[string]any{{
+								"id": "call_ws1", "type": "function",
+								"function": map[string]any{"name": "web_search", "arguments": `{"query":"qwen4-flash"}`},
+							}},
+						},
+					}},
+				})
+			})
+			defer ts.Close()
+
+			body := fmt.Sprintf(`{"model":"test-model","stream":%t,"messages":[{"role":"user","content":"search"}],"tools":[{"type":"function","function":{"name":"web_search","description":"Client search","parameters":{"type":"object","properties":{"query":{"type":"string"}}}}}]}`, streaming)
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			proxy.ServeHTTP(w, req)
+
+			if w.Code != http.StatusOK {
+				t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+			}
+			if calls != 1 {
+				t.Fatalf("expected exactly 1 upstream call (no proxy search loop), got %d", calls)
+			}
+			got := w.Body.String()
+			if !strings.Contains(got, "call_ws1") || !strings.Contains(got, "web_search") {
+				t.Fatalf("expected client web_search tool_call to pass through unchanged, got: %s", got)
+			}
+		})
+	}
+}
+
+func TestProxyHandler_ServerWebSearchOptions_InjectsToolAndStripsOption(t *testing.T) {
+	// A Chat Completions client explicitly requesting OpenAI server-side search
+	// via web_search_options should have web_search_options stripped and the
+	// proxy-owned web_search tool injected for the upstream model.
+	var captured map[string]any
+	proxy, ts := newTestProxyHandlerWithSearch(t, func(w http.ResponseWriter, r *http.Request) {
+		json.NewDecoder(r.Body).Decode(&captured)
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"id":"c1","model":"test-model","choices":[{"index":0,"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}]}`))
+	})
+	defer ts.Close()
+
+	body := `{"model":"test-model","web_search_options":{},"messages":[{"role":"user","content":"latest news"}]}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	proxy.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	if _, exists := captured["web_search_options"]; exists {
+		t.Fatalf("expected web_search_options stripped from upstream request, got: %v", captured)
+	}
+	tools, _ := captured["tools"].([]any)
+	if len(tools) != 1 {
+		t.Fatalf("expected injected web_search tool, got tools=%v", captured["tools"])
+	}
+}

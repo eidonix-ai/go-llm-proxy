@@ -79,6 +79,101 @@ func toolsContainName(tools any, name string) bool {
 	return false
 }
 
+// HasProxyServerSearch reports whether chatReq carries a stripped server-side
+// search tool (e.g. Anthropic web_search_20250305 or OpenAI/Codex web_search /
+// web_search_preview) that the proxy should fulfill server-side. Returns false
+// when the client already supplies its own client-side function tool named
+// "web_search" (e.g. Cletus, MCP clients) so the proxy never hijacks client
+// tools.
+func HasProxyServerSearch(chatReq map[string]any) bool {
+	stripped, ok := chatReq[InternalKeyStrippedTools].([]string)
+	if !ok || len(stripped) == 0 {
+		return false
+	}
+	if toolsContainName(chatReq["tools"], webSearchFunctionName) {
+		return false
+	}
+	for _, t := range stripped {
+		if isSearchServerTool(t) {
+			return true
+		}
+	}
+	return false
+}
+
+// serverSearchSignatures are byte patterns in a raw /v1/chat/completions body
+// that indicate the client requested a server-side search tool (OpenAI
+// web_search_options or a non-function server tool entry), as opposed to a
+// client-owned function tool {"type":"function","function":{"name":"web_search"}}.
+var serverSearchSignatures = [][]byte{
+	[]byte(`"web_search_options"`),
+	[]byte(`"web_search_preview"`),
+	[]byte(`"web_search_preview_2025_03_11"`),
+	[]byte(`"web_search_20250305"`),
+	[]byte(`"type":"web_search"`),
+	[]byte(`"type": "web_search"`),
+}
+
+// BodyHasServerSearch does a cheap pre-scan on a Chat Completions body to avoid
+// JSON unmarshaling every request when no server-side search feature is present.
+func BodyHasServerSearch(body []byte) bool {
+	for _, sig := range serverSearchSignatures {
+		if bytes.Contains(body, sig) {
+			return true
+		}
+	}
+	return false
+}
+
+// ExtractChatServerSearchTools strips OpenAI Chat Completions server-side
+// search fields (web_search_options and non-function server search entries in
+// tools) into InternalKeyStrippedTools so ProcessRequest converts them into
+// the proxy-owned web_search function tool. Client-defined function tools
+// ({"type":"function","function":{"name":"web_search",...}}) are never stripped
+// or claimed. Reports whether proxy-side search should intercept responses for
+// this request.
+func ExtractChatServerSearchTools(chatReq map[string]any) bool {
+	if chatReq == nil {
+		return false
+	}
+	var stripped []string
+	if existing, ok := chatReq[InternalKeyStrippedTools].([]string); ok {
+		stripped = append(stripped, existing...)
+	}
+
+	if _, hasOpts := chatReq["web_search_options"]; hasOpts {
+		delete(chatReq, "web_search_options")
+		stripped = append(stripped, "web_search")
+	}
+
+	if rawTools, ok := chatReq["tools"].([]any); ok && len(rawTools) > 0 {
+		kept := make([]any, 0, len(rawTools))
+		changed := false
+		for _, item := range rawTools {
+			if tm, ok := item.(map[string]any); ok {
+				if t, _ := tm["type"].(string); isSearchServerTool(t) {
+					stripped = append(stripped, t)
+					changed = true
+					continue
+				}
+			}
+			kept = append(kept, item)
+		}
+		if changed {
+			if len(kept) == 0 {
+				delete(chatReq, "tools")
+			} else {
+				chatReq["tools"] = kept
+			}
+		}
+	}
+
+	if len(stripped) > 0 {
+		chatReq[InternalKeyStrippedTools] = stripped
+	}
+	return HasProxyServerSearch(chatReq)
+}
+
 // convertOrInjectSearchTool handles web search for a translated Chat Completions request:
 //  1. If server tools (web_search_20250305, web_search_preview) were stripped during
 //     translation, re-inject as a regular function tool.

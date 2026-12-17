@@ -1530,3 +1530,84 @@ func TestMessagesHandler_MixedToolCalls(t *testing.T) {
 		t.Errorf("expected tool_use stop_reason for client tool, got %v", resp["stop_reason"])
 	}
 }
+
+func TestMessagesHandler_ClientCustomWebSearchTool_NotIntercepted(t *testing.T) {
+	// An Anthropic client declaring its own custom tool named "web_search"
+	// (with input_schema, NOT type:"web_search_20250305") must receive tool_use
+	// directly rather than having the proxy execute it server-side.
+	for _, streaming := range []bool{true, false} {
+		name := "non-streaming"
+		if streaming {
+			name = "streaming"
+		}
+		t.Run(name, func(t *testing.T) {
+			callCount := 0
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				callCount++
+				if streaming {
+					w.Header().Set("Content-Type", "text/event-stream")
+					flusher := w.(http.Flusher)
+					chunks := []string{
+						`{"id":"c1","model":"test-model","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"web_search","arguments":""}}]},"finish_reason":null}]}`,
+						`{"id":"c1","model":"test-model","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"query\":\"go\"}"}}]},"finish_reason":null}]}`,
+						`{"id":"c1","model":"test-model","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`,
+					}
+					for _, c := range chunks {
+						fmt.Fprintf(w, "data: %s\n\n", c)
+						flusher.Flush()
+					}
+					fmt.Fprintf(w, "data: [DONE]\n\n")
+					flusher.Flush()
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				json.NewEncoder(w).Encode(map[string]any{
+					"id": "c1", "model": "test-model",
+					"choices": []map[string]any{{
+						"index": 0, "finish_reason": "tool_calls",
+						"message": map[string]any{
+							"role": "assistant",
+							"tool_calls": []map[string]any{{
+								"id": "call_1", "type": "function",
+								"function": map[string]any{"name": "web_search", "arguments": `{"query":"go"}`},
+							}},
+						},
+					}},
+					"usage": map[string]any{"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+				})
+			}))
+			defer ts.Close()
+
+			cfg := &config.Config{
+				Processors: config.ProcessorsConfig{WebSearchKey: "tvly-test"},
+				Models: []config.ModelConfig{{
+					Name: "test-model", Backend: ts.URL + "/v1", APIKey: "secret",
+					Model: "test-model", Timeout: 30,
+				}},
+			}
+			cs := config.NewTestConfigStore(cfg)
+			pl := pipeline.NewPipeline(cs, http.DefaultClient)
+			h := NewMessagesHandler(cs, nil, pl)
+
+			body := fmt.Sprintf(`{"model":"test-model","max_tokens":1000,"stream":%t,"messages":[{"role":"user","content":"Search"}],"tools":[{"name":"web_search","description":"Client search","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}}]}`, streaming)
+			req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, req)
+
+			if w.Code != http.StatusOK {
+				t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+			}
+			if callCount != 1 {
+				t.Fatalf("expected 1 backend call (no proxy search loop), got %d", callCount)
+			}
+			got := w.Body.String()
+			if !strings.Contains(got, `"tool_use"`) || !strings.Contains(got, `"web_search"`) {
+				t.Fatalf("expected tool_use for client web_search tool, got: %s", got)
+			}
+			if strings.Contains(got, `"server_tool_use"`) {
+				t.Fatalf("did not expect server_tool_use for client-owned tool, got: %s", got)
+			}
+		})
+	}
+}

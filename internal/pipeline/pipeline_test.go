@@ -2064,3 +2064,96 @@ func TestEmitSearchResultBlocks_Format(t *testing.T) {
 		t.Fatal("expected error on second result")
 	}
 }
+
+func TestHasProxyServerSearch_And_ExtractChatServerSearchTools(t *testing.T) {
+	// Client-owned function tool web_search must NOT be claimed by proxy.
+	clientFnReq := map[string]any{
+		"model": "m",
+		"tools": []any{
+			map[string]any{
+				"type": "function",
+				"function": map[string]any{
+					"name":       "web_search",
+					"parameters": map[string]any{"type": "object"},
+				},
+			},
+		},
+	}
+	if ExtractChatServerSearchTools(clientFnReq) {
+		t.Fatal("expected client-owned web_search function tool NOT to trigger proxy search")
+	}
+	if BodyHasServerSearch([]byte(`{"model":"m","tools":[{"type":"function","function":{"name":"web_search"}}]}`)) {
+		t.Fatal("BodyHasServerSearch should be false for client-owned function tool web_search")
+	}
+
+	// OpenAI Chat Completions web_search_options IS a server-side search request.
+	if !BodyHasServerSearch([]byte(`{"model":"m","web_search_options":{}}`)) {
+		t.Fatal("BodyHasServerSearch should be true for web_search_options")
+	}
+	optsReq := map[string]any{
+		"model":              "m",
+		"web_search_options": map[string]any{},
+	}
+	if !ExtractChatServerSearchTools(optsReq) {
+		t.Fatal("expected web_search_options to enable proxy server search")
+	}
+	if _, exists := optsReq["web_search_options"]; exists {
+		t.Fatal("expected web_search_options to be stripped before forwarding upstream")
+	}
+	if !HasProxyServerSearch(optsReq) {
+		t.Fatal("expected HasProxyServerSearch to be true after stripping web_search_options")
+	}
+
+	// Non-function server tool in tools[] IS a server-side search request.
+	if !BodyHasServerSearch([]byte(`{"model":"m","tools":[{"type":"web_search_preview"}]}`)) {
+		t.Fatal("BodyHasServerSearch should be true for web_search_preview")
+	}
+	srvToolReq := map[string]any{
+		"model": "m",
+		"tools": []any{
+			map[string]any{"type": "web_search_preview"},
+			map[string]any{"type": "function", "function": map[string]any{"name": "bash"}},
+		},
+	}
+	if !ExtractChatServerSearchTools(srvToolReq) {
+		t.Fatal("expected web_search_preview to enable proxy server search")
+	}
+	keptTools := srvToolReq["tools"].([]any)
+	if len(keptTools) != 1 {
+		t.Fatalf("expected 1 remaining client tool, got %d", len(keptTools))
+	}
+
+	// If the client already owns a web_search function tool alongside a stripped
+	// server tool, HasProxyServerSearch stays false so the client's tool isn't hijacked.
+	bothReq := map[string]any{
+		"model": "m",
+		"tools": []any{
+			map[string]any{"type": "function", "function": map[string]any{"name": "web_search"}},
+		},
+		InternalKeyStrippedTools: []string{"web_search_20250305"},
+	}
+	if HasProxyServerSearch(bothReq) {
+		t.Fatal("expected HasProxyServerSearch false when client already defines web_search function")
+	}
+}
+
+func TestShouldRewriteSearch_RespectsOff(t *testing.T) {
+	cfg := &config.Config{
+		Processors: config.ProcessorsConfig{WebSearchKey: "tvly-test"},
+		Models: []config.ModelConfig{
+			{Name: "auto-m", Model: "auto-m"},
+			{Name: "off-m", Model: "off-m", RewriteWebSearch: "off"},
+			{Name: "on-m", Model: "on-m", RewriteWebSearch: "on"},
+		},
+	}
+	p := NewPipeline(config.NewTestConfigStore(cfg), http.DefaultClient)
+	if !p.ShouldRewriteSearch(&cfg.Models[0]) {
+		t.Fatal("expected auto model with key to rewrite search")
+	}
+	if p.ShouldRewriteSearch(&cfg.Models[1]) {
+		t.Fatal("expected rewrite_web_search: off to disable search rewriting")
+	}
+	if !p.ShouldRewriteSearch(&cfg.Models[2]) {
+		t.Fatal("expected rewrite_web_search: on with key to rewrite search")
+	}
+}
